@@ -551,24 +551,22 @@ OpenStatus MxpackReader::OpenFromDirectory(
     if (out_machine_code) *out_machine_code = mc;
 
     auto write_mc_file = [&]() {
-        try {
-            std::ofstream ofs(mc_txt, std::ios::binary | std::ios::trunc);
-            if (ofs) {
-                ofs << mc << "\n";
-            }
-        } catch (...) {
+        std::ofstream ofs(mc_txt, std::ios::binary | std::ios::trunc);
+        if (ofs) {
+            ofs << mc << "\n";
         }
     };
 
+    std::error_code ec;
     std::vector<uint8_t> lic_bytes;
     std::string load_err;
-    if (std::filesystem::exists(lic_bin)) {
+    if (std::filesystem::exists(lic_bin, ec) && !ec) {
         if (!LoadLicenseBytesFromFile(PathToUtf8(lic_bin), lic_bytes, &load_err)) {
             write_mc_file();
             st.error = load_err;
             return st;
         }
-    } else if (std::filesystem::exists(lic_txt)) {
+    } else if (ec = {}, std::filesystem::exists(lic_txt, ec) && !ec) {
         if (!LoadLicenseBytesFromFile(PathToUtf8(lic_txt), lic_bytes, &load_err)) {
             write_mc_file();
             st.error = load_err;

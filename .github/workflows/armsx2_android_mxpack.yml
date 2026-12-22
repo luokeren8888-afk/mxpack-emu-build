@@ -72,16 +72,17 @@ jobs:
               raise SystemExit(0)
           lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
           out = []
-          # Capture full Gradle "* What went wrong:" block if present
-          for idx, l in enumerate(lines):
-              if "* What went wrong:" in l:
-                  out.extend(x.strip() for x in lines[idx:idx+25] if x.strip())
-                  break
-          # Also capture compiler/cmake/linker errors
-          pat = re.compile(r"(error:|fatal error:|undefined reference|CMake Error|ld\.lld:|mxpack)", re.I)
+          # Capture compiler/cmake/linker errors first (ignore warning spam)
+          pat = re.compile(r"(\berror:|\bfatal error:|undefined reference|CMake Error|ld\.lld:)", re.I)
           hits = [l.strip() for l in lines if pat.search(l)]
           if hits:
-              out.extend(hits[-25:])
+              out.extend(hits[:30])
+          # Also capture Gradle "* What went wrong:" summary if no compiler error matched
+          if not out:
+              for idx, l in enumerate(lines):
+                  if "* What went wrong:" in l:
+                      out.extend(x.strip() for x in lines[idx:idx+25] if x.strip())
+                      break
           if not out:
               out = [l.strip() for l in lines[-30:] if l.strip()]
           # Emit up to 10 annotations, each <= 900 chars
