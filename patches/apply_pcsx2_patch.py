@@ -37,11 +37,11 @@ def main() -> int:
     cmake_path = repo / "pcsx2" / "CMakeLists.txt"
     cm = cmake_path.read_text(encoding="utf-8")
     if "mxpack_core" not in cm:
-        anchor = "target_link_libraries(PCSX2 PRIVATE PCSX2_LTO)"
+        anchor = "target_link_libraries(PCSX2 PRIVATE PCSX2_FLAGS)"
         addition = (
-            "target_link_libraries(PCSX2 PRIVATE PCSX2_LTO)\n"
+            "target_link_libraries(PCSX2 PRIVATE PCSX2_FLAGS)\n"
             "\n"
-            "# MXPack v1 offline encrypted texture pack reader\n"
+            "# MXPack v1 offline encrypted texture pack reader (unconditional — independent of LTO_PCSX2_CORE)\n"
             "if(EXISTS \"${CMAKE_CURRENT_SOURCE_DIR}/../mxpack_core/CMakeLists.txt\")\n"
             "\tadd_subdirectory(\"${CMAKE_CURRENT_SOURCE_DIR}/../mxpack_core\" \"${CMAKE_BINARY_DIR}/mxpack_core\")\n"
             "\ttarget_link_libraries(PCSX2_FLAGS INTERFACE mxpack_core)\n"
