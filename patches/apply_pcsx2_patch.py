@@ -53,6 +53,47 @@ def main() -> int:
     else:
         print("[SKIP] pcsx2/CMakeLists.txt already patched")
 
+    # 2b. Hook pcsx2/GS/Renderers/HW/GSTextureReplacements.h (export IsLegacyMxpackActive)
+    reph_path = repo / "pcsx2" / "GS" / "Renderers" / "HW" / "GSTextureReplacements.h"
+    reph = reph_path.read_text(encoding="utf-8")
+    if "IsLegacyMxpackActive" not in reph:
+        reph = replace_once(
+            reph,
+            "\tbool HasAnyReplacementTextures();",
+            "\tbool HasAnyReplacementTextures();\n\tbool IsLegacyMxpackActive();",
+            "GSTextureReplacements.h IsLegacyMxpackActive",
+        )
+        reph_path.write_text(reph, encoding="utf-8")
+        print("[OK] Patched GSTextureReplacements.h")
+    else:
+        print("[SKIP] GSTextureReplacements.h already patched")
+
+    # 2c. Hook pcsx2/GS/Renderers/HW/GSTextureCache.cpp (disable post-2023 SourceRegion shrink for legacy v1.7.4005 MXPack)
+    tc_path = repo / "pcsx2" / "GS" / "Renderers" / "HW" / "GSTextureCache.cpp"
+    tc = tc_path.read_text(encoding="utf-8")
+    if "IsLegacyMxpackActive" not in tc:
+        tc_anchor = "\t\tif (!region.HasEither() && m_temporary_source == nullptr && CLAMP.WMS == CLAMP_CLAMP && CLAMP.WMT == CLAMP_CLAMP)"
+        tc_new = (
+            "\t\t// MXPack legacy v1.7.4005 compatibility: keep full 1<<TW x 1<<TH hash without post-2023 SourceRegion cropping.\n"
+            "\t\tif (!GSTextureReplacements::IsLegacyMxpackActive() && !region.HasEither() && m_temporary_source == nullptr && CLAMP.WMS == CLAMP_CLAMP && CLAMP.WMT == CLAMP_CLAMP)"
+        )
+        tc = replace_once(tc, tc_anchor, tc_new, "GSTextureCache SourceRegion guard")
+        tc_fb_anchor = (
+            "\t\t// adjust texture size to fit\n"
+            "\t\ttw = region.HasX() ? region.GetWidth() : tw;"
+        )
+        tc_fb_new = (
+            "\t\tif (GSTextureReplacements::IsLegacyMxpackActive() && GSConfig.LoadTextureReplacements)\n"
+            "\t\t\tregion = SourceRegion{};\n"
+            "\t\t// adjust texture size to fit\n"
+            "\t\ttw = region.HasX() ? region.GetWidth() : tw;"
+        )
+        tc = replace_once(tc, tc_fb_anchor, tc_fb_new, "GSTextureCache reset region for legacy MXPack")
+        tc_path.write_text(tc, encoding="utf-8")
+        print("[OK] Patched GSTextureCache.cpp (legacy v1.7.4005 full-texture hashing)")
+    else:
+        print("[SKIP] GSTextureCache.cpp already patched")
+
     # 3. Hook pcsx2/GS/Renderers/HW/GSTextureReplacements.cpp
     rep_path = repo / "pcsx2" / "GS" / "Renderers" / "HW" / "GSTextureReplacements.cpp"
     rep = rep_path.read_text(encoding="utf-8")
@@ -66,7 +107,8 @@ def main() -> int:
             '#include "mxpack_pubkey.h"\n'
             'static mxpack::MxpackReader s_mxpack_reader;\n'
             'static bool s_mxpack_active = false;\n'
-            'static constexpr const char* kMxpackPrefix = "mxpack://";'
+            'static constexpr const char* kMxpackPrefix = "mxpack://";\n'
+            'bool GSTextureReplacements::IsLegacyMxpackActive() { return s_mxpack_active; }'
         )
         rep = replace_once(rep, inc_anchor, inc_new, "GSTextureReplacements includes")
 
@@ -125,7 +167,44 @@ def main() -> int:
         )
         rep = replace_once(rep, scan_anchor, scan_new, "ReloadReplacementMap mxpack open")
 
-        # 3d. Decrypt in RAM inside LoadReplacementTexture() via existing MemoryFile
+        # 3d. Log first 20 hits & misses during MXPack lookup for easy verification
+        lk_anchor = (
+            "\tauto fnit = s_replacement_texture_filenames.find(name);\n"
+            "\tif (fnit == s_replacement_texture_filenames.end())\n"
+            "\t\treturn nullptr;"
+        )
+        lk_new = (
+            "\tauto fnit = s_replacement_texture_filenames.find(name);\n"
+            "\tif (fnit == s_replacement_texture_filenames.end())\n"
+            "\t{\n"
+            "\t\tif (s_mxpack_active)\n"
+            "\t\t{\n"
+            "\t\t\tstatic u32 s_miss_logs = 0;\n"
+            "\t\t\tif (s_miss_logs < 25)\n"
+            "\t\t\t{\n"
+            "\t\t\t\t++s_miss_logs;\n"
+            "\t\t\t\tConsole.WriteLnFmt(\"MXPack MISS: {:x}-{:x}-{:08x} (region={}x{}, mip={})\",\n"
+            "\t\t\t\t\tname.TEX0Hash, name.CLUTHash, name.bits, name.region_width, name.region_height, mipmap ? 1 : 0);\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t\treturn nullptr;\n"
+            "\t}\n"
+            "\t{\n"
+            "\t\tif (s_mxpack_active)\n"
+            "\t\t{\n"
+            "\t\t\tstatic u32 s_hit_logs = 0;\n"
+            "\t\t\tif (s_hit_logs < 25)\n"
+            "\t\t\t{\n"
+            "\t\t\t\t++s_hit_logs;\n"
+            "\t\t\t\tConsole.WriteLnFmt(\"MXPack HIT: {:x}-{:x}-{:08x} -> {}\",\n"
+            "\t\t\t\t\tname.TEX0Hash, name.CLUTHash, name.bits, fnit->second.path);\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t}"
+        )
+        rep = replace_once(rep, lk_anchor, lk_new, "LookupReplacementTexture diagnostics")
+
+        # 3e. Decrypt in RAM inside LoadReplacementTexture() via existing MemoryFile
         load_anchor = "\tif (file.IsArchive())"
         load_new = (
             "\tif (s_mxpack_active && file.path.rfind(kMxpackPrefix, 0) == 0)\n"

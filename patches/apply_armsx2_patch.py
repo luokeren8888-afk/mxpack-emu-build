@@ -53,6 +53,47 @@ def main() -> int:
     else:
         print("[SKIP] pcsx2/CMakeLists.txt already patched")
 
+    # 2b. Hook pcsx2/GS/Renderers/HW/GSTextureReplacements.h (export IsLegacyMxpackActive)
+    reph_path = repo / "pcsx2" / "GS" / "Renderers" / "HW" / "GSTextureReplacements.h"
+    reph = reph_path.read_text(encoding="utf-8")
+    if "IsLegacyMxpackActive" not in reph:
+        reph = replace_once(
+            reph,
+            "\tbool HasAnyReplacementTextures();",
+            "\tbool HasAnyReplacementTextures();\n\tbool IsLegacyMxpackActive();",
+            "ARMSX2 GSTextureReplacements.h IsLegacyMxpackActive",
+        )
+        reph_path.write_text(reph, encoding="utf-8")
+        print("[OK] Patched GSTextureReplacements.h")
+    else:
+        print("[SKIP] GSTextureReplacements.h already patched")
+
+    # 2c. Hook pcsx2/GS/Renderers/HW/GSTextureCache.cpp (legacy v1.7.4005 full-texture hashing)
+    tc_path = repo / "pcsx2" / "GS" / "Renderers" / "HW" / "GSTextureCache.cpp"
+    tc = tc_path.read_text(encoding="utf-8")
+    if "IsLegacyMxpackActive" not in tc:
+        tc_anchor = "\t\tif (!region.HasEither() && m_temporary_source == nullptr && CLAMP.WMS == CLAMP_CLAMP && CLAMP.WMT == CLAMP_CLAMP)"
+        tc_new = (
+            "\t\t// MXPack legacy v1.7.4005 compatibility: keep full 1<<TW x 1<<TH hash without post-2023 SourceRegion cropping.\n"
+            "\t\tif (!GSTextureReplacements::IsLegacyMxpackActive() && !region.HasEither() && m_temporary_source == nullptr && CLAMP.WMS == CLAMP_CLAMP && CLAMP.WMT == CLAMP_CLAMP)"
+        )
+        tc = replace_once(tc, tc_anchor, tc_new, "ARMSX2 GSTextureCache SourceRegion guard")
+        tc_fb_anchor = (
+            "\t\t// adjust texture size to fit\n"
+            "\t\ttw = region.HasX() ? region.GetWidth() : tw;"
+        )
+        tc_fb_new = (
+            "\t\tif (GSTextureReplacements::IsLegacyMxpackActive() && GSConfig.LoadTextureReplacements)\n"
+            "\t\t\tregion = SourceRegion{};\n"
+            "\t\t// adjust texture size to fit\n"
+            "\t\ttw = region.HasX() ? region.GetWidth() : tw;"
+        )
+        tc = replace_once(tc, tc_fb_anchor, tc_fb_new, "ARMSX2 GSTextureCache reset region for legacy MXPack")
+        tc_path.write_text(tc, encoding="utf-8")
+        print("[OK] Patched GSTextureCache.cpp (legacy v1.7.4005 full-texture hashing)")
+    else:
+        print("[SKIP] GSTextureCache.cpp already patched")
+
     # 3. Hook platforms/android/app/src/main/cpp/native-lib.cpp to pass JavaVM* to mxpack_core
     nl_path = repo / "platforms" / "android" / "app" / "src" / "main" / "cpp" / "native-lib.cpp"
     nl = nl_path.read_text(encoding="utf-8")
@@ -134,6 +175,7 @@ def main() -> int:
             'static bool s_mxpack_active = false;\n'
             'static constexpr const char* kMxpackPrefix = "mxpack://";\n'
             'namespace GSTextureReplacements {\n'
+            'bool IsLegacyMxpackActive() { return s_mxpack_active; }\n'
             'bool MxpackDecryptByPath(const std::string& virtual_path, std::vector<u8>& out_bytes)\n'
             '{\n'
             '\tif (!s_mxpack_active || virtual_path.rfind(kMxpackPrefix, 0) != 0)\n'
