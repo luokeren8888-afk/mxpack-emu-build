@@ -56,7 +56,27 @@ jobs:
 
       - name: Build release APK
         working-directory: armsx2/platforms/android
-        run: ./gradlew :app:assembleRelease --stacktrace
+        shell: bash
+        run: |
+          set -o pipefail
+          ./gradlew :app:assembleRelease --stacktrace 2>&1 | tee /tmp/android_build.log
+
+      - name: Emit error summary annotations on failure
+        if: failure()
+        shell: python3
+        run: |
+          import pathlib, re
+          log = pathlib.Path("/tmp/android_build.log")
+          if not log.exists():
+              print("::error::android_build.log not found")
+              raise SystemExit(0)
+          lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+          pat = re.compile(r"(error:|ERROR:|fatal error:|undefined reference|CMake Error|FAILURE:|What went wrong:|ld\.lld:|mxpack)", re.I)
+          hits = [l for l in lines if pat.search(l)]
+          selected = hits[-30:] if hits else lines[-20:]
+          for l in selected:
+              msg = l.replace("%", "%25").replace("\r", "").replace("\n", " ")[:300]
+              print(f"::error::{msg}")
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
