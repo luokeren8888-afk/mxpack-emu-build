@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+build/
+fixture_out/
+master_secrets.json
+*.lic
+*.mxpack
+issued_licenses.csv
