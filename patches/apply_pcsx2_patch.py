@@ -60,7 +60,7 @@ def main() -> int:
         reph = replace_once(
             reph,
             "\tbool HasAnyReplacementTextures();",
-            "\tbool HasAnyReplacementTextures();\n\tbool IsLegacyMxpackActive();\n\tbool ProbeLegacyMxpackKey(const GSTextureCache::HashCacheKey& key, std::string* out_path);\n\tbool FindLegacyMxpackClutSample(u64 clut_hash, u32* out_bits, std::string* out_path, u32* out_count);",
+            "\tbool HasAnyReplacementTextures();\n\tbool IsLegacyMxpackActive();\n\tbool HasLegacyMxpackSize(u32 tw, u32 th);\n\tbool HasLegacyMxpackClut(u64 clut_hash);",
             "GSTextureReplacements.h IsLegacyMxpackActive",
         )
         reph_path.write_text(reph, encoding="utf-8")
@@ -74,16 +74,10 @@ def main() -> int:
     if "IsLegacyMxpackActive" not in tc:
         tc_dbg_anchor = "//Fixme: Several issues in here. Not handling depth stencil, pitch conversion doesnt work."
         tc_dbg_new = (
-            "struct MxpackDbgCtx {\n"
-            "\tGSTextureCache::SourceRegion orig_region;\n"
-            "\tu32 wms, wmt, minu, maxu, minv, maxv;\n"
-            "\tint sr_x, sr_y, sr_z, sr_w;\n"
-            "\tbool valid;\n"
-            "};\n"
-            "static thread_local MxpackDbgCtx s_mxpack_dbg{};\n"
+            "static thread_local GSTextureCache::SourceRegion s_mxpack_matched_region{};\n"
             "//Fixme: Several issues in here. Not handling depth stencil, pitch conversion doesnt work."
         )
-        tc = replace_once(tc, tc_dbg_anchor, tc_dbg_new, "GSTextureCache MxpackDbgCtx")
+        tc = replace_once(tc, tc_dbg_anchor, tc_dbg_new, "GSTextureCache s_mxpack_matched_region")
         tc_anchor = "\t\tif (!region.HasEither() && m_temporary_source == nullptr && CLAMP.WMS == CLAMP_CLAMP && CLAMP.WMT == CLAMP_CLAMP)"
         tc_new = (
             "\t\t// MXPack legacy v1.7.4005 compatibility: keep full 1<<TW x 1<<TH hash without post-2023 SourceRegion cropping.\n"
@@ -95,25 +89,33 @@ def main() -> int:
             "\t\ttw = region.HasX() ? region.GetWidth() : tw;"
         )
         tc_fb_new = (
-            "\t\ts_mxpack_dbg.orig_region = region;\n"
-            "\t\ts_mxpack_dbg.wms = CLAMP.WMS;\n"
-            "\t\ts_mxpack_dbg.wmt = CLAMP.WMT;\n"
-            "\t\ts_mxpack_dbg.minu = CLAMP.MINU;\n"
-            "\t\ts_mxpack_dbg.maxu = CLAMP.MAXU;\n"
-            "\t\ts_mxpack_dbg.minv = CLAMP.MINV;\n"
-            "\t\ts_mxpack_dbg.maxv = CLAMP.MAXV;\n"
-            "\t\ts_mxpack_dbg.sr_x = src_range ? src_range->x : -1;\n"
-            "\t\ts_mxpack_dbg.sr_y = src_range ? src_range->y : -1;\n"
-            "\t\ts_mxpack_dbg.sr_z = src_range ? src_range->z : -1;\n"
-            "\t\ts_mxpack_dbg.sr_w = src_range ? src_range->w : -1;\n"
-            "\t\ts_mxpack_dbg.valid = true;\n"
             "\t\tif (GSTextureReplacements::IsLegacyMxpackActive() && GSConfig.LoadTextureReplacements)\n"
             "\t\t\tregion = SourceRegion{};\n"
+            "\t\ts_mxpack_matched_region = SourceRegion{};\n"
             "\t\t// adjust texture size to fit\n"
             "\t\ttw = region.HasX() ? region.GetWidth() : tw;"
         )
         tc = replace_once(tc, tc_fb_anchor, tc_fb_new, "GSTextureCache reset region for legacy MXPack")
-        # Replace the original else-if block with our diagnostic probe + original logic
+        tc_apply_anchor = (
+            "\t\tif ((src->m_from_hash_cache = LookupHashCache(TEX0, TEXA, paltex, clut, lod, region)) != nullptr)\n"
+            "\t\t{\n"
+            "\t\t\tsrc->m_texture = src->m_from_hash_cache->texture;"
+        )
+        tc_apply_new = (
+            "\t\tif ((src->m_from_hash_cache = LookupHashCache(TEX0, TEXA, paltex, clut, lod, region)) != nullptr)\n"
+            "\t\t{\n"
+            "\t\t\tif (s_mxpack_matched_region.HasEither())\n"
+            "\t\t\t{\n"
+            "\t\t\t\tsrc->m_region = s_mxpack_matched_region;\n"
+            "\t\t\t\tconst int mw = s_mxpack_matched_region.HasX() ? s_mxpack_matched_region.GetWidth() : tw;\n"
+            "\t\t\t\tconst int mh = s_mxpack_matched_region.HasY() ? s_mxpack_matched_region.GetHeight() : th;\n"
+            "\t\t\t\tsrc->m_unscaled_size = GSVector2i(mw, mh);\n"
+            "\t\t\t\ts_mxpack_matched_region = SourceRegion{};\n"
+            "\t\t\t}\n"
+            "\t\t\tsrc->m_texture = src->m_from_hash_cache->texture;"
+        )
+        tc = replace_once(tc, tc_apply_anchor, tc_apply_new, "GSTextureCache apply matched region")
+        # Replace the original else-if block with legacy MXPack TW/TH/nolod fallback + original logic
         tc_full_anchor = (
             "\t\telse if (\n"
             "\t\t\treplacement_texture_pending ||\n"
@@ -136,58 +138,65 @@ def main() -> int:
         tc_probe_new = (
             "\t\telse\n"
             "\t\t{\n"
-            "\t\t\tif (GSTextureReplacements::IsLegacyMxpackActive() && !replacement_texture_pending)\n"
+            "\t\t\tif (GSTextureReplacements::IsLegacyMxpackActive() && !replacement_texture_pending &&\n"
+            "\t\t\t\t(TEX0.TW >= 9 || TEX0.TH >= 9 || lod != nullptr) &&\n"
+            "\t\t\t\t(!clut || key.CLUTHash == 0 || GSTextureReplacements::HasLegacyMxpackClut(key.CLUTHash)))\n"
             "\t\t\t{\n"
-            "\t\t\t\tconst MxpackDbgCtx dbg = s_mxpack_dbg;\n"
-            "\t\t\t\ts_mxpack_dbg.valid = false;\n"
-            "\t\t\t\tstatic std::vector<u64> s_seen_sigs;\n"
-            "\t\t\t\tstatic u32 s_font_misses = 0;\n"
-            "\t\t\t\tstatic u32 s_diag_logs = 0;\n"
-            "\t\t\t\tconst bool is_font = (TEX0.PSM == 0x14u && TEX0.TW == 5 && TEX0.TH == 5);\n"
-            "\t\t\t\tconst u64 sig = key.TEX0Hash ^ (key.CLUTHash * 0x9e3779b97f4a7c15ULL) ^ (key.TEX0.U64 >> 13);\n"
-            "\t\t\t\tbool seen = false;\n"
-            "\t\t\t\tfor (u64 v : s_seen_sigs) { if (v == sig) { seen = true; break; } }\n"
-            "\t\t\t\tif (!seen && s_diag_logs < 120 && (!is_font || s_font_misses < 3))\n"
-            "\t\t\t\t{\n"
-            "\t\t\t\t\ts_seen_sigs.push_back(sig);\n"
-            "\t\t\t\t\t++s_diag_logs;\n"
-            "\t\t\t\t\tif (is_font) ++s_font_misses;\n"
-            "\t\t\t\t\tstd::string hit_path, hit_tag;\n"
-            "\t\t\t\t\tauto try_probe = [&](const std::string& tag, const GIFRegTEX0& t, const GSVector2i* ld, SourceRegion rg) {\n"
-            "\t\t\t\t\t\tif (!hit_path.empty()) return;\n"
-            "\t\t\t\t\t\tconst HashCacheKey k2 = HashCacheKey::Create(t, TEXA, clut, ld, rg);\n"
-            "\t\t\t\t\t\tif (GSTextureReplacements::ProbeLegacyMxpackKey(k2, &hit_path))\n"
-            "\t\t\t\t\t\t\thit_tag = tag;\n"
-            "\t\t\t\t\t};\n"
-            "\t\t\t\t\tif (lod) try_probe(\"nolod\", TEX0, nullptr, SourceRegion{});\n"
-            "\t\t\t\t\tif (dbg.valid && dbg.orig_region.HasEither()) {\n"
-            "\t\t\t\t\t\ttry_probe(\"orig_reg\", TEX0, lod, dbg.orig_region);\n"
-            "\t\t\t\t\t\tif (lod) try_probe(\"orig_reg_nolod\", TEX0, nullptr, dbg.orig_region);\n"
+            "\t\t\t\tauto try_legacy = [&](u32 tw2, u32 th2) -> HashCacheEntry* {\n"
+            "\t\t\t\t\tif (!GSTextureReplacements::HasLegacyMxpackSize(tw2, th2))\n"
+            "\t\t\t\t\t\treturn nullptr;\n"
+            "\t\t\t\t\tGIFRegTEX0 t2 = TEX0;\n"
+            "\t\t\t\t\tt2.TW = tw2;\n"
+            "\t\t\t\t\tt2.TH = th2;\n"
+            "\t\t\t\t\tconst HashCacheKey k2 = HashCacheKey::Create(t2, TEXA, clut, nullptr, SourceRegion{});\n"
+            "\t\t\t\t\tSourceRegion rg{};\n"
+            "\t\t\t\t\tif (tw2 != TEX0.TW) rg.SetX(0, 1u << tw2);\n"
+            "\t\t\t\t\tif (th2 != TEX0.TH) rg.SetY(0, 1u << th2);\n"
+            "\t\t\t\t\tauto it2 = m_hash_cache.find(k2);\n"
+            "\t\t\t\t\tif (it2 != m_hash_cache.end() && it2->second.is_replacement)\n"
+            "\t\t\t\t\t{\n"
+            "\t\t\t\t\t\tpaltex = false;\n"
+            "\t\t\t\t\t\tit2->second.refcount++;\n"
+            "\t\t\t\t\t\ts_mxpack_matched_region = rg;\n"
+            "\t\t\t\t\t\treturn &it2->second;\n"
             "\t\t\t\t\t}\n"
-            "\t\t\t\t\tif (TEX0.TW >= 9 || TEX0.TH >= 9 || (dbg.valid && dbg.orig_region.HasEither())) {\n"
-            "\t\t\t\t\t\tstatic constexpr u32 kSizes[][2] = {{8,8},{9,9},{10,8},{8,10},{10,6},{7,7},{8,7},{7,8},{8,6},{6,6},{5,5},{10,1}};\n"
-            "\t\t\t\t\t\tfor (const auto& sz : kSizes) {\n"
-            "\t\t\t\t\t\t\tif (sz[0] == TEX0.TW && sz[1] == TEX0.TH) continue;\n"
-            "\t\t\t\t\t\t\tGIFRegTEX0 t2 = TEX0; t2.TW = sz[0]; t2.TH = sz[1];\n"
-            "\t\t\t\t\t\t\ttry_probe(fmt::format(\"tw{}_th{}_nolod\", sz[0], sz[1]), t2, nullptr, SourceRegion{});\n"
-            "\t\t\t\t\t\t\tif (lod)\n"
-            "\t\t\t\t\t\t\t\ttry_probe(fmt::format(\"tw{}_th{}_lod\", sz[0], sz[1]), t2, lod, SourceRegion{});\n"
+            "\t\t\t\t\tbool p2 = false;\n"
+            "\t\t\t\t\tstd::pair<u8, u8> a2;\n"
+            "\t\t\t\t\tif (GSTexture* r2 = GSTextureReplacements::LookupReplacementTexture(k2, false, &p2, &a2))\n"
+            "\t\t\t\t\t{\n"
+            "\t\t\t\t\t\tstatic u32 s_fb_logs = 0;\n"
+            "\t\t\t\t\t\tif (s_fb_logs < 25)\n"
+            "\t\t\t\t\t\t{\n"
+            "\t\t\t\t\t\t\t++s_fb_logs;\n"
+            "\t\t\t\t\t\t\tConsole.WriteLnFmt(\"MXPack LEGACY-HIT: TW={}x{}->{}x{} {:x}-{:x}-{:08x}\",\n"
+            "\t\t\t\t\t\t\t\tstatic_cast<u32>(TEX0.TW), static_cast<u32>(TEX0.TH), tw2, th2,\n"
+            "\t\t\t\t\t\t\t\tk2.TEX0Hash, k2.CLUTHash, static_cast<u32>((t2.U64 >> 20) & 0x3FFFULL));\n"
             "\t\t\t\t\t\t}\n"
+            "\t\t\t\t\t\tpaltex = false;\n"
+            "\t\t\t\t\t\ts_mxpack_matched_region = rg;\n"
+            "\t\t\t\t\t\tconst HashCacheEntry entry2{r2, 1u, 0u, a2, true, true};\n"
+            "\t\t\t\t\t\tm_hash_cache_replacement_memory_usage += entry2.texture->GetMemUsage();\n"
+            "\t\t\t\t\t\treturn &m_hash_cache.emplace(k2, entry2).first->second;\n"
             "\t\t\t\t\t}\n"
-            "\t\t\t\t\tu32 pack_bits = 0, pack_cnt = 0;\n"
-            "\t\t\t\t\tstd::string pack_sample;\n"
-            "\t\t\t\t\tconst bool has_clut = GSTextureReplacements::FindLegacyMxpackClutSample(key.CLUTHash, &pack_bits, &pack_sample, &pack_cnt);\n"
-            "\t\t\t\t\tConsole.WriteLnFmt(\n"
-            "\t\t\t\t\t\t\"MXPack DIAG: {:x}-{:x}-{:08x} TBP=0x{:x} TBW={} PSM=0x{:x} TW={} TH={} CBP=0x{:x} CLAMP=({},{}:{},{}|{},{}) origR=({},{}-{},{}) sr=({},{}-{},{}) lod=({},{}) clut={}({}) sample={} probe={}->{}\",\n"
-            "\t\t\t\t\t\tkey.TEX0Hash, key.CLUTHash, static_cast<u32>((TEX0.U64 >> 20) & 0x3FFFULL),\n"
-            "\t\t\t\t\t\tstatic_cast<u32>(TEX0.TBP0), static_cast<u32>(TEX0.TBW), static_cast<u32>(TEX0.PSM),\n"
-            "\t\t\t\t\t\tstatic_cast<u32>(TEX0.TW), static_cast<u32>(TEX0.TH), static_cast<u32>(TEX0.CBP),\n"
-            "\t\t\t\t\t\tdbg.wms, dbg.wmt, dbg.minu, dbg.maxu, dbg.minv, dbg.maxv,\n"
-            "\t\t\t\t\t\tdbg.orig_region.GetMinX(), dbg.orig_region.GetMinY(), dbg.orig_region.GetMaxX(), dbg.orig_region.GetMaxY(),\n"
-            "\t\t\t\t\t\tdbg.sr_x, dbg.sr_y, dbg.sr_z, dbg.sr_w,\n"
-            "\t\t\t\t\t\tlod ? lod->x : -1, lod ? lod->y : -1,\n"
-            "\t\t\t\t\t\thas_clut ? \"Y\" : \"N\", pack_cnt, has_clut ? pack_sample : \"-\",\n"
-            "\t\t\t\t\t\thit_tag.empty() ? \"NONE\" : hit_tag, hit_path.empty() ? \"-\" : hit_path);\n"
+            "\t\t\t\t\tif (p2)\n"
+            "\t\t\t\t\t\treplacement_texture_pending = true;\n"
+            "\t\t\t\t\treturn nullptr;\n"
+            "\t\t\t\t};\n"
+            "\t\t\t\tif (lod)\n"
+            "\t\t\t\t{\n"
+            "\t\t\t\t\tif (HashCacheEntry* e = try_legacy(TEX0.TW, TEX0.TH))\n"
+            "\t\t\t\t\t\treturn e;\n"
+            "\t\t\t\t}\n"
+            "\t\t\t\tif (TEX0.TW >= 9 || TEX0.TH >= 9)\n"
+            "\t\t\t\t{\n"
+            "\t\t\t\t\tstatic constexpr u32 kSizes[][2] = {{8,8},{9,9},{10,8},{8,10},{10,6},{6,10},{7,7},{8,7},{7,8},{8,6},{6,6},{5,5},{10,1}};\n"
+            "\t\t\t\t\tfor (const auto& sz : kSizes)\n"
+            "\t\t\t\t\t{\n"
+            "\t\t\t\t\t\tif (sz[0] > TEX0.TW || sz[1] > TEX0.TH || (sz[0] == TEX0.TW && sz[1] == TEX0.TH))\n"
+            "\t\t\t\t\t\t\tcontinue;\n"
+            "\t\t\t\t\t\tif (HashCacheEntry* e = try_legacy(sz[0], sz[1]))\n"
+            "\t\t\t\t\t\t\treturn e;\n"
+            "\t\t\t\t\t}\n"
             "\t\t\t\t}\n"
             "\t\t\t}\n"
             "\t\t\tif (replacement_texture_pending || (paltex && GSTextureReplacements::HasReplacementTextureWithOtherPalette(key)))\n"
@@ -197,7 +206,7 @@ def main() -> int:
             "\t\t\t}\n"
             "\t\t}"
         )
-        tc = replace_once(tc, tc_full_anchor, tc_probe_new, "GSTextureCache diagnostic probe")
+        tc = replace_once(tc, tc_full_anchor, tc_probe_new, "GSTextureCache legacy MXPack TW/TH fallback")
         tc_path.write_text(tc, encoding="utf-8")
         print("[OK] Patched GSTextureCache.cpp (legacy v1.7.4005 full-texture hashing)")
     else:
@@ -217,7 +226,11 @@ def main() -> int:
             'static mxpack::MxpackReader s_mxpack_reader;\n'
             'static bool s_mxpack_active = false;\n'
             'static constexpr const char* kMxpackPrefix = "mxpack://";\n'
-            'bool GSTextureReplacements::IsLegacyMxpackActive() { return s_mxpack_active; }'
+            'static bool s_mxpack_has_size[11][11] = {};\n'
+            'static std::unordered_set<u64> s_mxpack_known_cluts;\n'
+            'bool GSTextureReplacements::IsLegacyMxpackActive() { return s_mxpack_active; }\n'
+            'bool GSTextureReplacements::HasLegacyMxpackSize(u32 tw, u32 th) { return s_mxpack_active && tw <= 10 && th <= 10 && s_mxpack_has_size[tw][th]; }\n'
+            'bool GSTextureReplacements::HasLegacyMxpackClut(u64 clut_hash) { return s_mxpack_active && s_mxpack_known_cluts.find(clut_hash) != s_mxpack_known_cluts.end(); }'
         )
         rep = replace_once(rep, inc_anchor, inc_new, "GSTextureReplacements includes")
 
@@ -232,7 +245,9 @@ def main() -> int:
             "\t{\n"
             "\t\ts_replacement_texture_filenames.clear();\n"
             "\t\ts_mxpack_reader.Close();\n"
-            "\t\ts_mxpack_active = false;"
+            "\t\ts_mxpack_active = false;\n"
+            "\t\tfor (auto& row : s_mxpack_has_size) for (bool& v : row) v = false;\n"
+            "\t\ts_mxpack_known_cluts.clear();"
         )
         rep = replace_once(rep, clear_anchor, clear_new, "ReloadReplacementMap clear")
 
@@ -265,7 +280,13 @@ def main() -> int:
             "\t\t\tif (!GetLoader(e.filename))\n"
             "\t\t\t\tcontinue;\n"
             "\t\t\tif (std::optional<TextureName> name = ParseReplacementName(e.filename.c_str()))\n"
+            "\t\t\t{\n"
+            "\t\t\t\tif (name->TEX0_TW <= 10 && name->TEX0_TH <= 10)\n"
+            "\t\t\t\t\ts_mxpack_has_size[name->TEX0_TW][name->TEX0_TH] = true;\n"
+            "\t\t\t\tif (name->CLUTHash != 0)\n"
+            "\t\t\t\t\ts_mxpack_known_cluts.insert(name->CLUTHash);\n"
             "\t\t\t\tAddReplacementTexture(*name, e.filename.c_str(), std::string(kMxpackPrefix) + e.filename);\n"
+            "\t\t\t}\n"
             "\t\t}\n"
             "\t\tConsole.WriteLnFmt(\"MXPack: {} encrypted textures indexed for '{}' (buyer={})\",\n"
             "\t\t\ts_replacement_texture_filenames.size(), s_current_serial, st.buyer_id);\n"
@@ -346,42 +367,7 @@ def main() -> int:
             "\tconst GIFRegTEXA& TEXA, GSTextureCache::SourceRegion region, GSLocalMemory& mem, u32 level)\n"
             "{\n"
         )
-        dump_new = (
-            "bool GSTextureReplacements::ProbeLegacyMxpackKey(const GSTextureCache::HashCacheKey& key, std::string* out_path)\n"
-            "{\n"
-            "\tif (!s_mxpack_active)\n"
-            "\t\treturn false;\n"
-            "\tconst TextureName name = CreateTextureName(key, 0);\n"
-            "\tauto it = s_replacement_texture_filenames.find(name);\n"
-            "\tif (it == s_replacement_texture_filenames.end())\n"
-            "\t\treturn false;\n"
-            "\tif (out_path)\n"
-            "\t\t*out_path = it->second.path;\n"
-            "\treturn true;\n"
-            "}\n"
-            "bool GSTextureReplacements::FindLegacyMxpackClutSample(u64 clut_hash, u32* out_bits, std::string* out_path, u32* out_count)\n"
-            "{\n"
-            "\tif (!s_mxpack_active || clut_hash == 0)\n"
-            "\t\treturn false;\n"
-            "\tu32 cnt = 0;\n"
-            "\tfor (const auto& kv : s_replacement_texture_filenames)\n"
-            "\t{\n"
-            "\t\tif (kv.first.CLUTHash == clut_hash)\n"
-            "\t\t{\n"
-            "\t\t\tif (cnt == 0)\n"
-            "\t\t\t{\n"
-            "\t\t\t\tif (out_bits) *out_bits = kv.first.bits;\n"
-            "\t\t\t\tif (out_path) *out_path = kv.second.path;\n"
-            "\t\t\t}\n"
-            "\t\t\t++cnt;\n"
-            "\t\t}\n"
-            "\t}\n"
-            "\tif (out_count) *out_count = cnt;\n"
-            "\treturn cnt > 0;\n"
-            "}\n\n"
-            + dump_anchor
-            + "\t// Disabled in protected MXPack build.\n\treturn;\n"
-        )
+        dump_new = dump_anchor + "\t// Disabled in protected MXPack build.\n\treturn;\n"
         rep = replace_once(rep, dump_anchor, dump_new, "DumpTexture disable")
 
         rep_path.write_text(rep, encoding="utf-8")
