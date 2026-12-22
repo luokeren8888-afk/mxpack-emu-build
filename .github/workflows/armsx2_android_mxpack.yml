@@ -63,7 +63,7 @@ jobs:
 
       - name: Emit error summary annotations on failure
         if: failure()
-        shell: python3
+        shell: python
         run: |
           import pathlib, re
           log = pathlib.Path("/tmp/android_build.log")
@@ -71,12 +71,15 @@ jobs:
               print("::error::android_build.log not found")
               raise SystemExit(0)
           lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
-          pat = re.compile(r"(error:|ERROR:|fatal error:|undefined reference|CMake Error|FAILURE:|What went wrong:|ld\.lld:|mxpack)", re.I)
-          hits = [l for l in lines if pat.search(l)]
-          selected = hits[-30:] if hits else lines[-20:]
-          for l in selected:
-              msg = l.replace("%", "%25").replace("\r", "").replace("\n", " ")[:300]
-              print(f"::error::{msg}")
+          pat = re.compile(r"(error:|ERROR:|fatal error:|undefined reference|CMake Error|FAILURE:|What went wrong:|ld\.lld:|mxpack|mbedtls|ed25519)", re.I)
+          hits = [l.strip() for l in lines if pat.search(l)]
+          selected = hits[-50:] if hits else [l.strip() for l in lines[-40:]]
+          # Pack into up to 10 annotations (GitHub's per-step annotation display cap)
+          chunk_size = max(1, (len(selected) + 9) // 10)
+          for i in range(0, len(selected), chunk_size):
+              chunk = " || ".join(selected[i:i+chunk_size])
+              msg = chunk.replace("%", "%25").replace("\r", "").replace("\n", " ")[:900]
+              print(f"::error title=AndroidBuildErr{i//chunk_size+1}::{msg}")
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
