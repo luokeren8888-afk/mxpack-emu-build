@@ -2,6 +2,13 @@ name: Build Custom ARMSX2 Android APK (MXPack v1)
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'mxpack_core/**'
+      - 'patches/apply_armsx2_patch.py'
+      - '.github/workflows/armsx2_android_mxpack.yml'
 
 jobs:
   build_android_mxpack:

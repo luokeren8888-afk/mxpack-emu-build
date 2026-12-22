@@ -2,6 +2,13 @@ name: Build Custom PCSX2 Windows x64 Qt (MXPack v1)
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'mxpack_core/**'
+      - 'patches/apply_pcsx2_patch.py'
+      - '.github/workflows/pcsx2_win_x64_mxpack.yml'
 
 jobs:
   build_pcsx2_win_x64_mxpack:
