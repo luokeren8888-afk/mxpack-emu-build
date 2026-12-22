@@ -46,20 +46,20 @@ jobs:
           cd pcsx2\bin\resources
           curl -L -o patches.zip "https://github.com/PCSX2/pcsx2_patches/releases/latest/download/patches.zip"
 
-      - name: Restore or build PCSX2 Windows x64 dependencies
-        id: cache-deps
-        uses: actions/cache@v4
-        with:
-          path: pcsx2/deps
-          key: windows-2025-vs2026 x64 deps ${{ hashFiles('pcsx2/.github/workflows/scripts/windows/build-dependencies.bat', 'pcsx2/.github/workflows/scripts/common/*.patch') }}
-
-      - name: Build dependencies on cache miss (first run only, ~40-60 min)
-        if: steps.cache-deps.outputs.cache-hit != 'true'
-        working-directory: pcsx2
-        shell: cmd
+      - name: Download prebuilt PCSX2 Windows x64 dependencies
+        shell: pwsh
         run: |
-          call "%VCVARSPATH%" || exit /b
-          call .github\workflows\scripts\windows\build-dependencies.bat x64
+          $url = "https://github.com/PCSX2/pcsx2-windows-dependencies/releases/download/latest-windows-dependencies/pcsx2-windows-dependencies.7z"
+          curl.exe -L -sS -o "$env:RUNNER_TEMP\pcsx2-deps.7z" $url
+          New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\deps_unpack" -Force | Out-Null
+          7z x -y "$env:RUNNER_TEMP\pcsx2-deps.7z" "-o$env:RUNNER_TEMP\deps_unpack" | Out-Null
+          if (Test-Path "$env:RUNNER_TEMP\deps_unpack\deps") {
+            Move-Item "$env:RUNNER_TEMP\deps_unpack\deps" "pcsx2\deps"
+          } else {
+            Move-Item "$env:RUNNER_TEMP\deps_unpack" "pcsx2\deps"
+          }
+          Write-Host "deps contents:"
+          Get-ChildItem "pcsx2\deps" | Select-Object -ExpandProperty Name
 
       - name: Configure CMake
         working-directory: pcsx2
@@ -77,9 +77,33 @@ jobs:
           call "%VCVARSPATH%" || exit /b
           set "PATH=%PATH:C:\Program Files\LLVM\bin;=%"
           set "PATH=%PATH:C:\Program Files (x86)\LLVM\bin;=%"
-          cmake --build build --config Release || exit /b
+          cmake --build build --config Release > "%RUNNER_TEMP%\win_build.log" 2>&1
+          if errorlevel 1 (
+            type "%RUNNER_TEMP%\win_build.log"
+            exit /b 1
+          )
+          type "%RUNNER_TEMP%\win_build.log"
           cmake --install build --config Release || exit /b
           if exist bin\resources\fonts\Twemoji* del bin\resources\fonts\Twemoji*
+
+      - name: Emit error summary annotations on failure
+        if: failure()
+        shell: python
+        run: |
+          import os, pathlib, re
+          log = pathlib.Path(os.environ["RUNNER_TEMP"]) / "win_build.log"
+          if not log.exists():
+              print("::error::win_build.log not found")
+              raise SystemExit(0)
+          lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+          pat = re.compile(r"(error C\d+|error LNK\d+|fatal error|error:|FAILED:|CMake Error|undefined reference|mxpack)", re.I)
+          hits = [l.strip() for l in lines if pat.search(l)]
+          selected = hits[-30:] if hits else [l.strip() for l in lines[-25:] if l.strip()]
+          chunk_size = max(1, (len(selected) + 9) // 10)
+          for i in range(0, len(selected), chunk_size):
+              chunk = " || ".join(selected[i:i+chunk_size])
+              msg = chunk.replace("%", "%25").replace("\r", "").replace("\n", " ")[:900]
+              print(f"::error title=WinErr{i//chunk_size+1}::{msg}")
 
       - name: Upload Windows x64 artifact
         uses: actions/upload-artifact@v4
